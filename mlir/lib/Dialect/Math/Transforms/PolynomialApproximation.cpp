@@ -237,7 +237,6 @@ static std::pair<Value, Value> frexp(ImplicitLocOpBuilder &builder, Value arg,
   auto i32Vec = broadcast(i32, shape);
   auto f32Vec = broadcast(builder.getF32Type(), shape);
 
-  Value cst126f = f32Cst(builder, 126.0f);
   Value cstHalf = f32Cst(builder, 0.5f);
   Value cstInvMantMask = f32FromBits(builder, ~0x7f800000u);
 
@@ -256,10 +255,14 @@ static std::pair<Value, Value> frexp(ImplicitLocOpBuilder &builder, Value arg,
   Value biasedExponentBits = arith::ShRUIOp::create(
       builder, arith::BitcastOp::create(builder, i32Vec, arg0),
       bcast(i32Cst(builder, 23)));
-  Value biasedExponent =
-      arith::SIToFPOp::create(builder, f32Vec, biasedExponentBits);
-  Value exponent =
-      arith::SubFOp::create(builder, biasedExponent, bcast(cst126f));
+  Value exponentBits = arith::SubIOp::create(
+      builder, biasedExponentBits, bcast(i32Cst(builder, 126)));
+  Value exponentShifted = arith::AddIOp::create(
+      builder, exponentBits, bcast(i32Cst(builder, 0x4B400000)));
+  Value exponentMagicF =
+      arith::BitcastOp::create(builder, f32Vec, exponentShifted);
+  Value exponent = arith::SubFOp::create(
+      builder, exponentMagicF, bcast(f32Cst(builder, 12582912.0f)));
 
   return {normalizedFraction, exponent};
 }
@@ -1281,7 +1284,6 @@ ExpApproximation::matchAndRewrite(math::ExpOp op,
   auto bcast = [&](Value value) -> Value {
     return broadcast(builder, value, shape);
   };
-  auto floor = [&](Value a) { return math::FloorOp::create(builder, a); };
   auto fmla = [&](Value a, Value b, Value c) {
     return math::FmaOp::create(builder, a, b, c);
   };
@@ -1310,7 +1312,6 @@ ExpApproximation::matchAndRewrite(math::ExpOp op,
   // 2^-126.
 
   // Constants.
-  Value cstHalf = bcast(f32Cst(builder, 0.5f));
   Value cstOne = bcast(f32Cst(builder, 1.0f));
 
   // 1/log(2)
@@ -1332,7 +1333,10 @@ ExpApproximation::matchAndRewrite(math::ExpOp op,
   //   log(2^-126) = -87.337...
   Value x = op.getOperand();
   x = clampWithNormals(builder, shape, x, -87.8f, 88.8f);
-  Value n = floor(fmla(x, cstLog2ef, cstHalf));
+  Value cstRoundMagic = bcast(f32Cst(builder, 12582912.0f));
+  Value n = arith::SubFOp::create(
+      builder, arith::AddFOp::create(builder, mul(x, cstLog2ef), cstRoundMagic),
+      cstRoundMagic);
 
   // When we eventually do the multiplication in e^a * 2^n, we need to handle
   // the case when n > 127, the max fp32 exponent (so 2^n == inf) but e^a < 1

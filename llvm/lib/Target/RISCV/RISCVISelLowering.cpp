@@ -9139,6 +9139,46 @@ SDValue RISCVTargetLowering::LowerOperation(SDValue Op,
         VL);
     return convertFromScalableVector(VT, Res, DAG, Subtarget);
   }
+  case ISD::FDIV: {
+    EVT VT = Op.getValueType();
+    if (VT.isFixedLengthVector() && VT.isFloatingPoint()) {
+      SDLoc DL(Op);
+      MVT XLenVT = Subtarget.getXLenVT();
+      EVT EltVT = VT.getVectorElementType();
+      SmallVector<SDValue, 8> Elts;
+      for (unsigned I = 0, E = VT.getVectorNumElements(); I != E; ++I) {
+        SDValue Idx = DAG.getConstant(I, DL, XLenVT);
+        SDValue LHS = DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, EltVT,
+                                  Op.getOperand(0), Idx);
+        SDValue RHS = DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, EltVT,
+                                  Op.getOperand(1), Idx);
+        Elts.push_back(DAG.getNode(ISD::FDIV, DL, EltVT, LHS, RHS));
+      }
+      return DAG.getBuildVector(VT, DL, Elts);
+    }
+    if (isPromotedOpNeedingSplit(Op, Subtarget, *this))
+      return SplitVectorOp(Op, DAG);
+    return lowerToScalableOp(Op, DAG);
+  }
+  case ISD::FSQRT: {
+    EVT VT = Op.getValueType();
+    if (VT.isFixedLengthVector() && VT.isFloatingPoint()) {
+      SDLoc DL(Op);
+      MVT XLenVT = Subtarget.getXLenVT();
+      EVT EltVT = VT.getVectorElementType();
+      SmallVector<SDValue, 8> Elts;
+      for (unsigned I = 0, E = VT.getVectorNumElements(); I != E; ++I) {
+        SDValue Idx = DAG.getConstant(I, DL, XLenVT);
+        SDValue Src = DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, EltVT,
+                                  Op.getOperand(0), Idx);
+        Elts.push_back(DAG.getNode(ISD::FSQRT, DL, EltVT, Src));
+      }
+      return DAG.getBuildVector(VT, DL, Elts);
+    }
+    if (isPromotedOpNeedingSplit(Op, Subtarget, *this))
+      return SplitVectorOp(Op, DAG);
+    return lowerToScalableOp(Op, DAG);
+  }
   case ISD::FABS:
   case ISD::FNEG:
     if (Op.getValueType() == MVT::f16 || Op.getValueType() == MVT::bf16)
@@ -9147,8 +9187,6 @@ SDValue RISCVTargetLowering::LowerOperation(SDValue Op,
   case ISD::FADD:
   case ISD::FSUB:
   case ISD::FMUL:
-  case ISD::FDIV:
-  case ISD::FSQRT:
   case ISD::FMA:
   case ISD::FMINNUM:
   case ISD::FMAXNUM:
@@ -21423,6 +21461,28 @@ SDValue RISCVTargetLowering::PerformDAGCombine(SDNode *N,
     return true;
   };
 
+  auto GetFPVectorSplatScalar = [&](SDValue V) -> SDValue {
+    if (!V.getValueType().isVector() && V.getValueType().isFloatingPoint())
+      return V;
+    if (SDValue Splat = DAG.getSplatValue(V, /*LegalTypes=*/true))
+      return Splat;
+    switch (V.getOpcode()) {
+    case RISCVISD::VFMV_V_F_VL:
+    case RISCVISD::VFMV_S_F_VL:
+      return V.getOperand(1);
+    default:
+      return SDValue();
+    }
+  };
+
+  auto IsAllOnesMask = [](SDValue Mask) -> bool {
+    return ISD::isConstantSplatVectorAllOnes(Mask.getNode());
+  };
+
+  auto BuildOneElementVector = [&](EVT VT, SDValue Scalar) -> SDValue {
+    return DAG.getBuildVector(VT, DL, Scalar);
+  };
+
   switch (N->getOpcode()) {
   default:
     break;
@@ -22312,6 +22372,84 @@ SDValue RISCVTargetLowering::PerformDAGCombine(SDNode *N,
   case RISCVISD::VFWADD_W_VL:
   case RISCVISD::VFWSUB_W_VL:
     return combineOp_VLToVWOp_VL(N, DCI, Subtarget);
+  case ISD::FDIV: {
+    EVT VT = N->getValueType(0);
+    if (VT.isFixedLengthVector() && VT.getVectorNumElements() == 1 &&
+        VT.isFloatingPoint()) {
+      EVT EltVT = VT.getVectorElementType();
+      SDValue Zero = DAG.getConstant(0, DL, XLenVT);
+      SDValue LHS = DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, EltVT,
+                                N->getOperand(0), Zero);
+      SDValue RHS = DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, EltVT,
+                                N->getOperand(1), Zero);
+      SDValue Div = DAG.getNode(ISD::FDIV, DL, EltVT, LHS, RHS);
+      return BuildOneElementVector(VT, Div);
+    }
+    if (!VT.isScalableVector() || !VT.isFloatingPoint())
+      break;
+    SDValue LHS = N->getOperand(0);
+    SDValue RHS = N->getOperand(1);
+    SDValue ScalarRHS = GetFPVectorSplatScalar(RHS);
+    if (!ScalarRHS)
+      break;
+
+    SDValue Mask, VL;
+    std::tie(Mask, VL) =
+        getDefaultScalableVLOps(VT.getSimpleVT(), DL, DAG, Subtarget);
+    EVT EltVT = VT.getVectorElementType();
+    SDValue One = DAG.getConstantFP(1.0, DL, EltVT);
+    SDValue Reciprocal = DAG.getNode(ISD::FDIV, DL, EltVT, One, ScalarRHS);
+    SDValue Passthru = DAG.getUNDEF(VT);
+    SDValue ReciprocalVec =
+        DAG.getNode(RISCVISD::VFMV_V_F_VL, DL, VT, Passthru, Reciprocal, VL);
+    return DAG.getNode(RISCVISD::FMUL_VL, DL, VT, LHS, ReciprocalVec,
+                       Passthru, Mask, VL);
+  }
+  case ISD::FSQRT: {
+    EVT VT = N->getValueType(0);
+    if (!VT.isFixedLengthVector() || VT.getVectorNumElements() != 1 ||
+        !VT.isFloatingPoint())
+      break;
+    EVT EltVT = VT.getVectorElementType();
+    SDValue Zero = DAG.getConstant(0, DL, XLenVT);
+    SDValue Src =
+        DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, EltVT, N->getOperand(0), Zero);
+    SDValue Sqrt = DAG.getNode(ISD::FSQRT, DL, EltVT, Src);
+    return BuildOneElementVector(VT, Sqrt);
+  }
+  case RISCVISD::FDIV_VL: {
+    SDValue LHS = N->getOperand(0);
+    SDValue RHS = N->getOperand(1);
+    SDValue Passthru = N->getOperand(2);
+    SDValue Mask = N->getOperand(3);
+    SDValue VL = N->getOperand(4);
+    SDValue ScalarRHS = GetFPVectorSplatScalar(RHS);
+    if (!ScalarRHS || !IsAllOnesMask(Mask))
+      break;
+
+    EVT EltVT = LHS.getValueType().getVectorElementType();
+    SDValue One = DAG.getConstantFP(1.0, DL, EltVT);
+    SDValue Reciprocal = DAG.getNode(ISD::FDIV, DL, EltVT, One, ScalarRHS);
+    SDValue ReciprocalVec = DAG.getNode(RISCVISD::VFMV_V_F_VL, DL,
+                                        N->getValueType(0), Passthru,
+                                        Reciprocal, VL);
+    return DAG.getNode(RISCVISD::FMUL_VL, DL, N->getValueType(0), LHS,
+                       ReciprocalVec, Passthru, Mask, VL);
+  }
+  case RISCVISD::FSQRT_VL: {
+    SDValue Src = N->getOperand(0);
+    SDValue Mask = N->getOperand(1);
+    SDValue VL = N->getOperand(2);
+    if (!isOneConstant(VL) || !IsAllOnesMask(Mask))
+      break;
+
+    EVT EltVT = Src.getValueType().getVectorElementType();
+    SDValue Zero = DAG.getConstant(0, DL, XLenVT);
+    SDValue Scalar = DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, EltVT, Src, Zero);
+    SDValue Sqrt = DAG.getNode(ISD::FSQRT, DL, EltVT, Scalar);
+    return DAG.getNode(RISCVISD::VFMV_S_F_VL, DL, N->getValueType(0),
+                       DAG.getUNDEF(N->getValueType(0)), Sqrt, VL);
+  }
   case ISD::LOAD:
   case ISD::STORE: {
     if (DCI.isAfterLegalizeDAG())
